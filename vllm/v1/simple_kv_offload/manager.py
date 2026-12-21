@@ -1205,13 +1205,14 @@ class SimpleCPUOffloadScheduler:
                     )
 
         # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
-        # Lazy stores come from the GPU eviction end; return them there.
+        # Lazy stores come from the GPU eviction end; return them there, or the
+        # lazy walk moves on to other blocks and an idle engine never settles.
         self.cpu_block_pool.free_blocks(cpu_blocks)
         gpu_blocks = [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
         self._gpu_block_pool.free_blocks(gpu_blocks)
         if self._lazy_mode:
             self._gpu_block_pool.deprioritize_blocks(
-                b for b in gpu_blocks if b.block_hash is not None
+                (b for b in gpu_blocks if b.block_hash is not None), evict_next=True
             )
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:
