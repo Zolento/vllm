@@ -1090,6 +1090,105 @@ def test_free_kv_cache_block_queue_reset_cached_head():
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
 
 
+def _set_block_hash(block: KVCacheBlock, label: str) -> None:
+    block.set_block_hash(make_block_hash_with_group_id(BlockHash(label.encode()), 0))
+
+
+def _make_hashed_block(block_id: int, label: str) -> KVCacheBlock:
+    block = KVCacheBlock(block_id=block_id)
+    _set_block_hash(block, label)
+    return block
+
+
+def test_insert_after_uncached_places_blocks_before_cached_and_middle() -> None:
+    """New blocks stay behind uncached blocks and ahead of cached blocks."""
+    uncached_1 = KVCacheBlock(block_id=0)
+    uncached_2 = KVCacheBlock(block_id=1)
+    cached = _make_hashed_block(2, "cached")
+    older_1 = _make_hashed_block(3, "older_1")
+    older_2 = _make_hashed_block(4, "older_2")
+    newer_1 = _make_hashed_block(5, "newer_1")
+    newer_2 = _make_hashed_block(6, "newer_2")
+
+    queue = FreeKVCacheBlockQueue([])
+    queue.append_n([cached])
+    queue.insert_before_cached([older_1, older_2])
+    queue.prepend_n([uncached_1, uncached_2])
+    queue.insert_after_uncached([newer_1, newer_2])
+
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        1,
+        5,
+        6,
+        3,
+        4,
+        2,
+    ]
+    assert queue.num_free_blocks == 7
+
+
+def test_insert_after_uncached_without_cached_blocks_falls_back_to_tail() -> None:
+    """Without cached blocks, new blocks are appended to the free queue."""
+    uncached_1 = KVCacheBlock(block_id=0)
+    uncached_2 = KVCacheBlock(block_id=1)
+    cached = _make_hashed_block(2, "cached")
+
+    queue = FreeKVCacheBlockQueue([uncached_1, uncached_2])
+    queue.insert_after_uncached([cached])
+
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+    assert queue.num_free_blocks == 3
+
+
+def test_insert_after_uncached_empty_batch_preserves_queue() -> None:
+    """An empty batch leaves the free queue unchanged."""
+    queue = FreeKVCacheBlockQueue(
+        [
+            KVCacheBlock(block_id=0),
+            KVCacheBlock(block_id=1),
+            _make_hashed_block(2, "cached"),
+        ]
+    )
+    before = [b.block_id for b in queue.get_all_free_blocks()]
+
+    queue.insert_after_uncached([])
+
+    assert [b.block_id for b in queue.get_all_free_blocks()] == before
+    assert queue.num_free_blocks == 3
+
+
+def test_insert_after_uncached_preserves_cached_head_for_later_operations() -> None:
+    """Later inserts and appends still respect the original cached head."""
+    uncached_1 = KVCacheBlock(block_id=0)
+    uncached_2 = KVCacheBlock(block_id=1)
+    cached_head = _make_hashed_block(2, "cached_head")
+    cached_tail = _make_hashed_block(3, "cached_tail")
+    evict_next = _make_hashed_block(4, "evict_next")
+    later_middle = _make_hashed_block(5, "later_middle")
+    later_cached = _make_hashed_block(6, "later_cached")
+
+    queue = FreeKVCacheBlockQueue([uncached_1, uncached_2])
+    queue.append_n([cached_head, cached_tail])
+    queue.insert_after_uncached([evict_next])
+
+    # A later default insert targets the original cached head, and a later
+    # append still goes to the tail.
+    queue.insert_before_cached([later_middle])
+    queue.append(later_cached)
+
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        1,
+        4,
+        5,
+        2,
+        3,
+        6,
+    ]
+    assert queue.num_free_blocks == 7
+
+
 def test_block_pool_free_and_deprioritize_blocks_ordering():
     """free_blocks + deprioritize_blocks keeps [uncached, deprioritized, LRU]."""
     from vllm.v1.core.block_pool import BlockPool
@@ -1117,6 +1216,62 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     assert pinned.block_id not in free_ids
     assert pool.get_new_blocks(1)[0].block_id == uncached.block_id
     assert d1.block_hash is not None
+
+
+def test_deprioritize_blocks_evict_next_orders_before_earlier_deprioritized() -> None:
+    """Evict-next blocks move ahead of earlier deprioritized blocks."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
+    c_lru, old_1, old_2, new_1, new_2, uncached = pool.get_new_blocks(
+        pool.get_num_free_blocks()
+    )
+    for label, block in (
+        ("c_lru", c_lru),
+        ("old_1", old_1),
+        ("old_2", old_2),
+        ("new_1", new_1),
+        ("new_2", new_2),
+    ):
+        _set_block_hash(block, label)
+
+    pool.free_blocks([c_lru])
+    pool.free_blocks([old_1, old_2])
+    pool.deprioritize_blocks([old_1, old_2])
+    pool.free_blocks([new_1, new_2])
+    pool.deprioritize_blocks([new_1, new_2], evict_next=True)
+    pool.free_blocks([uncached])
+
+    free_ids = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert free_ids == [
+        uncached.block_id,
+        new_1.block_id,
+        new_2.block_id,
+        old_1.block_id,
+        old_2.block_id,
+        c_lru.block_id,
+    ]
+    assert pool.free_block_queue.num_free_blocks == 6
+    assert pool.get_new_blocks(1)[0].block_id == uncached.block_id
+
+
+def test_deprioritize_blocks_evict_next_skips_referenced_blocks() -> None:
+    """Referenced blocks are left in place by the evict-next path."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
+    moving, pinned = pool.get_new_blocks(pool.get_num_free_blocks())
+    _set_block_hash(moving, "moving")
+    _set_block_hash(pinned, "pinned")
+
+    pool.touch([pinned])
+    pool.free_blocks([moving])
+    pool.deprioritize_blocks([moving, pinned], evict_next=True)
+
+    free_ids = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert free_ids == [moving.block_id]
+    assert pool.free_block_queue.num_free_blocks == 1
+    assert pinned.block_id not in free_ids
 
 
 def test_generate_block_hash_extra_keys():
