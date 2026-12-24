@@ -909,6 +909,70 @@ def test_chunked_local_attention_possible_cached_prefix():
     run_one_case([random.choice([True, False])] * 8 + [False, False], 1, 10)
 
 
+@pytest.mark.parametrize(
+    ("chunk_size", "max_length", "cached_indices", "expected_hit", "expected_backed"),
+    [
+        (8, 12, (4, 5), 12, (4, 5)),
+        (8, 12, (4,), 8, ()),
+        (8, 10, (4,), 8, ()),
+        (8, 6, (0, 1), 4, (0, 1)),
+        (8, 6, (0,), 0, ()),
+        (6, 8, (0, 1), 4, (0, 1)),
+        (6, 8, (3,), 8, (3,)),
+    ],
+)
+def test_chunked_local_attention_cache_hits_follow_alignment(
+    chunk_size,
+    max_length,
+    cached_indices,
+    expected_hit,
+    expected_backed,
+):
+    block_size = 2
+    alignment_tokens = 4
+    chunked_local_attention_spec = ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        attention_chunk_size=chunk_size,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_chunked_local_attention_manager(
+        chunked_local_attention_spec, block_pool
+    )
+    block_hashes = [BlockHash(str(i).encode()) for i in range(8)]
+    for index in cached_indices:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[index], 0),
+            block_pool.blocks[10 + index],
+        )
+
+    computed_blocks, hit_length = manager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=max_length,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=chunked_local_attention_spec.manager_config,
+        alignment_tokens=alignment_tokens,
+    )
+
+    assert hit_length == expected_hit
+    assert hit_length % alignment_tokens == 0
+    assert len(computed_blocks[0]) == expected_hit // block_size
+    assert (
+        tuple(
+            index for index, block in enumerate(computed_blocks[0]) if not block.is_null
+        )
+        == expected_backed
+    )
+
+
 def test_sliding_window_possible_cached_prefix():
     block_size = 2
     sliding_window_spec = SlidingWindowManager.layer_config(

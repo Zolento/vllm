@@ -1990,9 +1990,8 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             "chunked local attention groups"
         )
         assert dcp_world_size == 1, "DCP not support chunked local attn now."
-        assert block_size == alignment_tokens, (
-            "KV cache groups with different block sizes are not compatible with "
-            "chunked local attention now"
+        assert alignment_tokens % block_size == 0, (
+            "Chunked local attention alignment must be a multiple of block size"
         )
         block_hashes = resolve_block_hashes(
             block_hashes,
@@ -2001,33 +2000,43 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-        max_num_blocks = max_length // block_size
-        if max_length > 0:
-            local_attention_start_idx = (
-                max_length // params.attention_chunk_size * params.attention_chunk_size
-            )
-        else:
-            local_attention_start_idx = 0
-        # we marked blocks out of window as computed
-        # with null blocks, and blocks inside window based on cache lookup
-        # result [null] [null] ... [null] [hit block 1 (1st block contain
-        # last window)] [hit block 2] ... [hit block x]
-        local_attention_start_block_idx = local_attention_start_idx // block_size
-        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
-            [block_pool.null_block] * local_attention_start_block_idx
-            for _ in range(len(kv_cache_group_ids))
-        )
-        for i in range(local_attention_start_block_idx, max_num_blocks):
-            block_hash = block_hashes[i]
-            if cached_block := block_pool.get_cached_block(
-                block_hash, kv_cache_group_ids
-            ):
-                for computed, cached in zip(computed_blocks, cached_block):
-                    computed.append(cached)
+        while True:
+            max_num_blocks = max_length // block_size
+            if max_length > 0:
+                local_attention_start_idx = (
+                    max_length
+                    // params.attention_chunk_size
+                    * params.attention_chunk_size
+                )
             else:
-                break
-        hit_length = len(computed_blocks[0]) * block_size
-        return computed_blocks, hit_length
+                local_attention_start_idx = 0
+            # Mark blocks outside the window as computed with null blocks and
+            # blocks inside the window from the cache lookup:
+            # [null] ... [null] [hit block 1] [hit block 2] ...
+            local_attention_start_block_idx = local_attention_start_idx // block_size
+            computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+                [block_pool.null_block] * local_attention_start_block_idx
+                for _ in range(len(kv_cache_group_ids))
+            )
+            for i in range(local_attention_start_block_idx, max_num_blocks):
+                block_hash = block_hashes[i]
+                if cached_block := block_pool.get_cached_block(
+                    block_hash, kv_cache_group_ids
+                ):
+                    for computed, cached in zip(computed_blocks, cached_block):
+                        computed.append(cached)
+                else:
+                    break
+            hit_length = len(computed_blocks[0]) * block_size
+            aligned_hit_length = hit_length - hit_length % alignment_tokens
+            if aligned_hit_length >= local_attention_start_idx:
+                num_blocks = aligned_hit_length // block_size
+                for computed in computed_blocks:
+                    del computed[num_blocks:]
+                return computed_blocks, aligned_hit_length
+            # The aligned boundary fell into an earlier local-attention chunk.
+            # Retry there without treating that chunk's window blocks as skipped.
+            max_length = aligned_hit_length
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.

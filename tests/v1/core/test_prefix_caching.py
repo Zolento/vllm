@@ -18,6 +18,7 @@ import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.config_utils import create_test_vllm_config
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
@@ -48,6 +49,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -78,13 +83,20 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpecKind,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    chunked_local_layer,
+    full_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -2963,6 +2975,85 @@ def test_prefill_hybrid_model_hash_lookahead():
     manager.block_pool.evict_blocks({evicted.block_id})
     _, hit, _ = manager.get_computed_blocks(prime)
     assert hit == 64
+
+
+def test_chunked_local_prefix_cache_with_mixed_block_sizes():
+    vllm_config = create_test_vllm_config()
+    vllm_config.cache_config.block_size = 64
+    vllm_config.cache_config.enable_prefix_caching = True
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+
+    fp8 = AttentionSpec(
+        block_size=64,
+        num_kv_heads=8,
+        head_size=64,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    bf16 = AttentionSpec(
+        block_size=64,
+        num_kv_heads=8,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    layer_configs = {
+        "model.layers.0.self_attn": full_layer(fp8),
+        "model.layers.1.self_attn": chunked_local_layer(bf16, attention_chunk_size=256),
+        "model.layers.2.self_attn": chunked_local_layer(bf16, attention_chunk_size=256),
+        "model.layers.3.self_attn": chunked_local_layer(bf16, attention_chunk_size=256),
+        "model.layers.4.self_attn": full_layer(fp8),
+    }
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    assert sorted(group.block_size for group in groups) == [64, 64, 128]
+    kv_cache_config = get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=128
+    )
+    scheduler_block_size, hash_block_size = kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    assert (scheduler_block_size, hash_block_size) == (128, 64)
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+    )
+
+    prompt = list(range(385))
+    prime = make_request("prime", prompt, hash_block_size, sha256)
+    computed_blocks, hit_length, _ = manager.get_computed_blocks(prime)
+    assert hit_length == 0
+    assert manager.allocate_slots(prime, len(prompt), hit_length, computed_blocks)
+
+    reader = make_request("reader", prompt, hash_block_size, sha256)
+    computed_blocks, hit_length, _ = manager.get_computed_blocks(reader)
+    assert hit_length == 384
+    full_group_ids = [
+        index
+        for index, group in enumerate(kv_cache_config.kv_cache_groups)
+        if group.block_size == 128
+    ]
+    local_group_ids = [
+        index
+        for index, group in enumerate(kv_cache_config.kv_cache_groups)
+        if group.block_size == 64
+    ]
+    assert len(full_group_ids) == 1
+    assert len(local_group_ids) == 2
+    for group_id in full_group_ids:
+        assert len(computed_blocks.blocks[group_id]) == hit_length // 128
+    for group_id in local_group_ids:
+        local_blocks = computed_blocks.blocks[group_id]
+        assert len(local_blocks) == hit_length // 64
+        assert all(block.is_null for block in local_blocks[:4])
+        assert all(not block.is_null for block in local_blocks[4:])
+    assert manager.allocate_slots(
+        reader, len(prompt) - hit_length, hit_length, computed_blocks
+    )
+    manager.free(prime)
+    manager.free(reader)
 
 
 def _test_partial_request_hit(
