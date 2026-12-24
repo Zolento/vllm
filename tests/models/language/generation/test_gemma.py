@@ -86,6 +86,56 @@ def test_gemma4_dspark_loads_confidence_head(
     torch.testing.assert_close(model.compute_confidence(hidden, markov), expected)
 
 
+@pytest.mark.cpu_model
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize(
+    ("checkpoint_name", "runtime_name", "expected_flags"),
+    [
+        (
+            "embed_tokens.weight",
+            "model.embed_tokens.weight",
+            (True, False),
+        ),
+        (
+            "lm_head.weight",
+            "lm_head.weight",
+            (False, True),
+        ),
+    ],
+)
+def test_gemma4_dspark_load_weights_marks_own_embedding_and_lm_head(
+    checkpoint_name, runtime_name, expected_flags
+) -> None:
+    config = SimpleNamespace(
+        vocab_size=64,
+        hidden_size=8,
+        target_layer_ids=[0, 1],
+        num_hidden_layers=0,
+        rms_norm_eps=1e-6,
+        markov_rank=4,
+        enable_confidence_head=False,
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=config),
+        ),
+    )
+    model = Gemma4DSparkForCausalLM(vllm_config=cast(VllmConfig, vllm_config))
+    assert not model.has_own_embed_tokens
+    assert not model.has_own_lm_head
+    weight = torch.zeros((config.vocab_size, config.hidden_size), dtype=torch.bfloat16)
+
+    loaded = model.load_weights([(checkpoint_name, weight)])
+
+    assert loaded == {runtime_name}
+    assert (
+        model.has_own_embed_tokens,
+        model.has_own_lm_head,
+    ) == expected_flags
+
+
 @pytest.mark.cpu_test
 def test_gemma4_attention_mapper() -> None:
     """Layers with a qkv_proj pack q/k/v; `attention_k_eq_v` full-attention
