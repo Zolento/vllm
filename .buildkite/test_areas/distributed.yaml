@@ -24,6 +24,7 @@ steps:
   - pytest -v -s tests/distributed/test_shm_buffer.py
   - pytest -v -s tests/distributed/test_shm_storage.py
   - pytest -v -s tests/distributed/test_pipeline_partition.py
+  - pytest -v -s tests/distributed/test_parallel_state_init.py
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
@@ -47,6 +48,7 @@ steps:
       - pytest -v -s tests/distributed/test_dspark_fc_columns.py
       - pytest -v -s tests/distributed/test_cpu_all_reduce.py
       - pytest -v -s tests/distributed/test_pipeline_partition.py
+      - pytest -v -s tests/distributed/test_parallel_state_init.py
       - pytest -v -s tests/distributed/test_shm_broadcast.py
       - pytest -v -s tests/distributed/test_shm_buffer.py
       - pytest -v -s tests/distributed/test_shm_storage.py

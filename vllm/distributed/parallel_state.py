@@ -1948,18 +1948,17 @@ def init_distributed_environment(
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    enable_elastic_ep = config is not None and config.parallel_config.enable_elastic_ep
+    parallel_config = config.parallel_config if config is not None else None
+    enable_elastic_ep = (
+        parallel_config is not None and parallel_config.enable_elastic_ep
+    )
     world_pg_store: Store | None = None
     if (
-        config is not None
-        and config.parallel_config.distributed_executor_backend != "external_launcher"
-        and (
-            config.parallel_config.nnodes > 1
-            or config.parallel_config.data_parallel_size > 1
-        )
+        parallel_config is not None
+        and parallel_config.distributed_executor_backend != "external_launcher"
+        and (parallel_config.nnodes > 1 or parallel_config.data_parallel_size > 1)
         and not enable_elastic_ep
     ):
-        parallel_config = config.parallel_config
         # adjust to take into account data parallelism
         # offset the rank by the data parallel rank
         rank = parallel_config.data_parallel_rank * world_size + rank
@@ -2115,9 +2114,11 @@ def init_distributed_environment(
         assert _WORLD.world_size == torch.distributed.get_world_size(), (
             "world group already initialized with a different world size"
         )
-    if config is not None and config.parallel_config.nnodes_within_dp > 1:
+    if parallel_config is not None and parallel_config.nnodes_within_dp > 1:
         if parallel_config.data_parallel_size > 1:
-            world_size_inner_dp = parallel_config.world_size
+            world_size_inner_dp = (
+                torch.distributed.get_world_size() // parallel_config.data_parallel_size
+            )
             group_ranks = [
                 [dp_rank * world_size_inner_dp + i for i in range(world_size_inner_dp)]
                 for dp_rank in range(parallel_config.data_parallel_size)
