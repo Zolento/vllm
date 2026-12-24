@@ -322,17 +322,10 @@ class TokenIDScanner:
         delta_text.  If a terminal's text is not found in delta_text,
         it is deferred to the next scan() call.
 
-        Anchors are resolved right-to-left with `rfind` so that each
-        anchor binds to the *rightmost* available occurrence of its
-        text.  This prevents earlier literal lookalikes (e.g. a user
-        mentioning `<tool_call>` in prose) from stealing the position
-        of a real special-token anchor that appears later.
-
-        If the same anchor text appears multiple times as real special
-        tokens (not prose), the rightmost-first binding could misalign.
-        In practice this doesn't happen: each special token ID maps to
-        a distinct PreLexedTerminal, and duplicates in prose are resolved
-        by the token-ID filtering layer above.
+        Anchors bind right-to-left to the rightmost available occurrence.
+        Literal copies in the following plain-token groups are skipped so a
+        spelled tag in an argument cannot steal a real anchor that appears
+        earlier; earlier lookalikes are avoided by right-to-left binding.
         """
         anchors = [item for item in results if isinstance(item, PreLexedTerminal)]
         if not anchors:
@@ -352,11 +345,26 @@ class TokenIDScanner:
         # rightmost occurrence that is still before the next anchor.
         positions: list[int] = [-1] * len(anchors)
         search_end = len(delta_text)
+        search_group_end = len(anchors)
         for i in range(len(anchors) - 1, -1, -1):
-            pos = delta_text.rfind(anchors[i].text, 0, search_end)
+            text = anchors[i].text
+            literal_count = (
+                0
+                if not text
+                else sum(
+                    "".join(group).count(text)
+                    for group in token_groups[i + 1 : search_group_end + 1]
+                )
+            )
+            pos = search_end
+            for _ in range(literal_count + 1):
+                pos = delta_text.rfind(text, 0, pos)
+                if pos < 0:
+                    break
             if pos >= 0:
                 positions[i] = pos
                 search_end = pos
+                search_group_end = i
 
         # Build results left-to-right using the resolved positions.
         new_results: list[LexerInput] = []

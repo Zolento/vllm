@@ -1015,3 +1015,63 @@ class TestRebuildFromAnchorsCascadingDeferral:
         assert bare_scanner._deferred_post_text == "more"
         assert len(bare_scanner._deferred_terminals) == 1
         assert bare_scanner._deferred_terminals[0].terminal == "THINK_END"
+
+
+def test_literal_tool_start_after_real_anchor_in_rebuilt_text():
+    tool_start = "<|tool_call>"
+    tokenizer = MagicMock()
+    tokenizer.decode.side_effect = lambda ids: {
+        1: "▁pre",
+        2: "call:write_file{text:",
+        3: tool_start,
+        4: "}",
+        100: tool_start,
+    }[ids[0]]
+    scanner = TokenIDScanner({100: "TOOL_START"}, tokenizer)
+
+    items = scanner.scan(
+        delta_text=f"pre{tool_start}call:write_file{{text:{tool_start}}}",
+        delta_token_ids=[1, 100, 2, 3, 4],
+    )
+
+    assert len(items) == 3
+    assert isinstance(items[0], TextChunk) and items[0].text == "pre"
+    assert isinstance(items[1], PreLexedTerminal) and items[1].terminal == "TOOL_START"
+    assert (
+        isinstance(items[2], TextChunk)
+        and items[2].text == "call:write_file{text:<|tool_call>}"
+    )
+
+
+def test_missing_middle_anchor_keeps_literal_from_stealing_earlier_anchor():
+    tool_start = "<|tool_call>"
+    channel_end = "<channel|>"
+    tool_end = "</tool_call>"
+    tokenizer = MagicMock()
+    tokenizer.decode.side_effect = lambda ids: {
+        1: "▁pre",
+        2: tool_start,
+        3: "suffix",
+        100: tool_start,
+        101: channel_end,
+        102: tool_end,
+    }[ids[0]]
+    scanner = TokenIDScanner(
+        {100: "TOOL_START", 101: "THINK_END", 102: "TOOL_END"},
+        tokenizer,
+    )
+
+    items = scanner.scan(
+        delta_text=f"pre{tool_start}{tool_start}suffix{tool_end}",
+        delta_token_ids=[1, 100, 101, 2, 3, 102],
+    )
+
+    assert len(items) == 4
+    assert isinstance(items[0], TextChunk) and items[0].text == "pre"
+    assert isinstance(items[1], PreLexedTerminal) and items[1].terminal == "TOOL_START"
+    assert isinstance(items[2], TextChunk) and items[2].text == f"{tool_start}suffix"
+    assert isinstance(items[3], PreLexedTerminal) and items[3].terminal == "TOOL_END"
+    deferred = scanner.flush_pending()
+    assert [
+        item.terminal for item in deferred if isinstance(item, PreLexedTerminal)
+    ] == ["THINK_END"]
