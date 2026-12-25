@@ -141,15 +141,17 @@ def main(args: argparse.Namespace) -> None:
         num_splits = _fa2_decode_num_splits(
             num_reqs=batch,
             seq_len=args.max_model_len,
+            num_heads_q=args.num_q_heads,
             num_heads_kv=args.num_kv_heads,
             head_dim=args.head_dim,
+            max_splits=args.max_splits,
             num_sms=props.multi_processor_count,
             smem_per_sm=props.shared_memory_per_multiprocessor,
             regs_per_sm=props.regs_per_multiprocessor,
             max_threads_per_sm=props.max_threads_per_multi_processor,
         )
         if num_splits <= 1:
-            print(f"batch={batch}: builder keeps automatic splits, skipping")
+            print(f"batch={batch}: selected {num_splits} split(s), skipping")
             continue
 
         for context in args.contexts:
@@ -176,21 +178,24 @@ def main(args: argparse.Namespace) -> None:
             graphs = {}
             for name, splits in (("auto", 0), ("selected", num_splits)):
                 out = torch.empty_like(q)
-                run = _make_call(
-                    q,
-                    k,
-                    v,
-                    out,
-                    cu_seqlens_q,
-                    seqused_k,
-                    block_table,
-                    args.max_model_len,
-                    scale,
-                    splits,
+                graphs[name] = _capture_graph(
+                    _make_call(
+                        q,
+                        k,
+                        v,
+                        out,
+                        cu_seqlens_q,
+                        seqused_k,
+                        block_table,
+                        args.max_model_len,
+                        scale,
+                        splits,
+                    )
                 )
-                run()
+                out.fill_(float("nan"))
                 outputs[name] = out
-                graphs[name] = _capture_graph(run)
+            for graph in graphs.values():
+                graph.replay()
             torch.accelerator.synchronize()
             max_diff = (
                 (outputs["selected"].float() - outputs["auto"].float()).abs().max()
@@ -212,6 +217,10 @@ def main(args: argparse.Namespace) -> None:
                 }
             )
 
+    if not rows:
+        print("No eligible batches for this device configuration.")
+        return
+
     print(
         tabulate(
             rows,
@@ -230,6 +239,7 @@ if __name__ == "__main__":
         "--contexts", type=int, nargs="+", default=[512, 1024, 2048, 4096]
     )
     parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-splits", type=int, default=32)
     parser.add_argument("--num-q-heads", type=int, default=16)
     parser.add_argument("--num-kv-heads", type=int, default=8)
     parser.add_argument("--head-dim", type=int, default=128)

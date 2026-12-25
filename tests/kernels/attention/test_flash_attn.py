@@ -198,7 +198,7 @@ def test_varlen_with_paged_kv(
     output = output if not use_out else out
 
     ref_output = ref_paged_attn(
-        query=query,
+        query=query.clone(),
         key_cache=key_cache,
         value_cache=value_cache,
         query_lens=query_lens,
@@ -414,7 +414,7 @@ def test_fa2_decode_explicit_num_splits_cuda_graph_replay() -> None:
         graph.replay()
         torch.accelerator.synchronize()
         ref_output = ref_paged_attn(
-            query=query,
+            query=query.clone(),
             key_cache=key_cache,
             value_cache=value_cache,
             query_lens=[1],
@@ -423,6 +423,87 @@ def test_fa2_decode_explicit_num_splits_cuda_graph_replay() -> None:
             scale=scale,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@torch.inference_mode()
+def test_fa2_decode_explicit_num_splits_padded_batch_replay() -> None:
+    if not is_fa_version_supported(2):
+        pytest.skip(f'FA2 unsupported: "{fa_version_unsupported_reason(2)}"')
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+
+    num_reqs = 2
+    head_size = 128
+    block_size = 64
+    kv_len = 2048
+    pages = kv_len // block_size
+    scale = head_size**-0.5
+    query = torch.randn(num_reqs, 16, head_size, dtype=torch.bfloat16)
+    key_cache = torch.randn(
+        num_reqs * pages,
+        block_size,
+        8,
+        head_size,
+        dtype=torch.bfloat16,
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.arange(num_reqs * pages, dtype=torch.int32).view(
+        num_reqs, pages
+    )
+    seqused_k = torch.full((num_reqs,), kv_len, dtype=torch.int32)
+    cu_seqlens_q = torch.arange(num_reqs + 1, dtype=torch.int32)
+    output = torch.empty_like(query)
+
+    def run() -> None:
+        flash_attn_varlen_func(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=1,
+            max_seqlen_k=kv_len,
+            softmax_scale=scale,
+            causal=True,
+            block_table=block_tables,
+            num_splits=2,
+            fa_version=2,
+        )
+
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    for active_req, seq_lens in ((0, [kv_len, 0]), (1, [0, kv_len])):
+        seqused_k.copy_(torch.tensor(seq_lens, dtype=torch.int32, device="cuda"))
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.accelerator.synchronize()
+        ref_output = ref_paged_attn(
+            query=query[active_req : active_req + 1].clone(),
+            key_cache=key_cache,
+            value_cache=value_cache,
+            query_lens=[1],
+            kv_lens=[kv_len],
+            block_tables=block_tables[active_req : active_req + 1],
+            scale=scale,
+        )
+        torch.testing.assert_close(
+            output[active_req : active_req + 1],
+            ref_output,
+            atol=1.5e-2,
+            rtol=1e-2,
+        )
+        empty_req = 1 - active_req
+        torch.testing.assert_close(
+            output[empty_req : empty_req + 1],
+            torch.zeros_like(ref_output),
+            atol=0,
+            rtol=0,
+        )
 
 
 def test_fa2_explicit_num_splits_rejects_non_decode_swapped_shapes() -> None:

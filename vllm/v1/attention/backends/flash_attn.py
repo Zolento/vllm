@@ -104,26 +104,70 @@ _FA2_HEAD_DIMS = (32, 64, 96, 128, 192, 256)
 _FA2_MAX_NUM_SPLITS = 128
 
 
+def _fa2_split_eligible(num_kv_blocks: int, splits: int) -> bool:
+    if splits == 1:
+        return True
+    return (num_kv_blocks + splits - 1) // splits != (num_kv_blocks + splits - 2) // (
+        splits - 1
+    )
+
+
+def _fa2_num_splits_heuristic(
+    batch_nheads_mblocks: int,
+    num_slots: int,
+    num_kv_blocks: int,
+    max_splits: int,
+) -> int:
+    """FA2's split heuristic with the C++ kernel's float32 arithmetic."""
+    if batch_nheads_mblocks <= 0 or num_slots <= 0 or num_kv_blocks <= 0:
+        return 1
+    if np.float32(batch_nheads_mblocks) >= np.float32(0.8) * np.float32(num_slots):
+        return 1
+    max_splits = min(max_splits, num_slots, num_kv_blocks)
+    efficiencies = [np.float32(0.0)] * (max_splits + 1)
+    max_efficiency = np.float32(0.0)
+    for splits in range(1, max_splits + 1):
+        if not _fa2_split_eligible(num_kv_blocks, splits):
+            continue
+        n_waves = np.float32(batch_nheads_mblocks * splits) / np.float32(num_slots)
+        efficiency = n_waves / np.ceil(n_waves)
+        efficiencies[splits] = efficiency
+        max_efficiency = max(max_efficiency, efficiency)
+    threshold = 0.85 * float(max_efficiency)
+    for splits in range(1, max_splits + 1):
+        if _fa2_split_eligible(num_kv_blocks, splits) and (
+            float(efficiencies[splits]) >= threshold
+        ):
+            return splits
+    return 1
+
+
 def _fa2_decode_num_splits(
     *,
     num_reqs: int,
     seq_len: int,
+    num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
+    max_splits: int,
     num_sms: int,
     smem_per_sm: int,
     regs_per_sm: int,
     max_threads_per_sm: int,
 ) -> int:
-    """Return a fixed FA2 decode split count, or 0 to use FA2's heuristic."""
+    """Return a FA2 decode split count within max_splits, or 0 to defer."""
     if (
         num_reqs <= 0
+        or num_heads_q <= 0
         or num_heads_kv <= 0
+        or num_heads_q % num_heads_kv != 0
         or head_dim <= 0
         or head_dim > _FA2_HEAD_DIMS[-1]
+        or max_splits <= 0
         or num_sms <= 0
     ):
         return 0
+    max_splits = min(max_splits, _FA2_MAX_NUM_SPLITS)
     kernel_head_dim = next(d for d in _FA2_HEAD_DIMS if d >= head_dim)
     block_n = 256 if kernel_head_dim <= 64 else 128 if kernel_head_dim <= 128 else 64
     # Q tile + double-buffered K/V tiles, plus one KiB static shared memory.
@@ -133,18 +177,22 @@ def _fa2_decode_num_splits(
         regs_per_sm // (4 * 32 * 256),
         max_threads_per_sm // (4 * 32),
     )
-    # FA2's split heuristic assumes two CTAs per SM.
+    # FA2's heuristic assumes two CTAs per SM. Leave other configurations
+    # untouched so their existing split counts and numerics are preserved.
     if ctas_per_sm != 1:
         return 0
-
-    slots = num_sms * ctas_per_sm
-    ctas_per_split = num_reqs * num_heads_kv
+    if max_splits == 1:
+        return 1
     num_kv_blocks = (seq_len + block_n - 1) // block_n
-    splits = min(slots // ctas_per_split, num_kv_blocks, _FA2_MAX_NUM_SPLITS)
-    grid_ctas = ctas_per_split * splits
-    if splits <= 1 or grid_ctas > slots or grid_ctas * 5 < slots * 4:
-        return 0
-    return splits
+    m_blocks = (num_heads_q // num_heads_kv + 63) // 64
+    ctas_per_split = num_reqs * num_heads_kv * m_blocks
+    max_wave_splits = min(num_sms // ctas_per_split, num_kv_blocks, max_splits)
+    for splits in range(max_wave_splits, 1, -1):
+        if _fa2_split_eligible(num_kv_blocks, splits):
+            return splits
+    return _fa2_num_splits_heuristic(
+        ctas_per_split, num_sms * 2, num_kv_blocks, max_splits
+    )
 
 
 def _fa2_split_decode_eligible(layers: dict[str, Any], num_heads_kv: int) -> bool:
@@ -1174,8 +1222,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             max_num_splits = _fa2_decode_num_splits(
                 num_reqs=num_reqs,
                 seq_len=max_seq_len,
+                num_heads_q=self.num_heads_q,
                 num_heads_kv=self.num_heads_kv,
                 head_dim=self.headdim,
+                max_splits=(
+                    self.attention_config.flash_attn_max_num_splits_for_cuda_graph
+                ),
                 num_sms=num_sms,
                 smem_per_sm=smem_per_sm,
                 regs_per_sm=regs_per_sm,
