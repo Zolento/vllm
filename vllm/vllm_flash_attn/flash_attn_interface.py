@@ -278,7 +278,7 @@ def flash_attn_varlen_func(
         k_descale: descale factor for FP8 k. Same constraints as q_descale.
         v_descale: descale factor for FP8 v. Same constraints as q_descale.
         num_splits: int. Number of splits for the split-KV kernel; 0 lets the kernel
-           choose. FA2 only supports 0 or 1.
+           choose. FA2 supports explicit splits only for single-token GQA/MQA decode.
         output_scale: scale for fused FP8 output quantization. FA4 only.
         fa_version: int. FlashAttention major version to dispatch to.
         s_aux: learnable per-head attention sink logits. Not supported by FA2.
@@ -372,7 +372,20 @@ def flash_attn_varlen_func(
         if s_aux is not None:
             raise NotImplementedError("FA2 does not support s_aux")
         if num_splits > 1:
-            raise NotImplementedError("FA2 does not support num_splits > 1")
+            num_heads_kv = k.shape[2] if block_table is not None else k.shape[1]
+            swapped_decode = (
+                max_seqlen_q == 1
+                and q.shape[1] > num_heads_kv
+                and real_window_size[0] < 0
+                and real_window_size[1] < 0
+                and dropout_p == 0.0
+                and q.shape[-1] % 8 == 0
+                and alibi_slopes is None
+            )
+            if not swapped_decode:
+                raise NotImplementedError(
+                    "FA2 only supports num_splits > 1 for single-token GQA/MQA decode"
+                )
         if mask_mod is not None:
             raise NotImplementedError("FA2 does not support mask_mod")
         if aux_tensors is not None:

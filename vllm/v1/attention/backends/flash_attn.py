@@ -100,6 +100,74 @@ FA4_DENSE_MAX_SEQLEN_K = 8192
 FA4_DENSE_LONG_SEQLEN_K = 16384
 # One KV head of head size 512 over this many keys outgrows Hopper's L2.
 FA4_DENSE_KV_CLUSTER_SEQLEN_K = 65536
+_FA2_HEAD_DIMS = (32, 64, 96, 128, 192, 256)
+_FA2_MAX_NUM_SPLITS = 128
+
+
+def _fa2_decode_num_splits(
+    *,
+    num_reqs: int,
+    seq_len: int,
+    num_heads_kv: int,
+    head_dim: int,
+    num_sms: int,
+    smem_per_sm: int,
+    regs_per_sm: int,
+    max_threads_per_sm: int,
+) -> int:
+    """Return a fixed FA2 decode split count, or 0 to use FA2's heuristic."""
+    if (
+        num_reqs <= 0
+        or num_heads_kv <= 0
+        or head_dim <= 0
+        or head_dim > _FA2_HEAD_DIMS[-1]
+        or num_sms <= 0
+    ):
+        return 0
+    kernel_head_dim = next(d for d in _FA2_HEAD_DIMS if d >= head_dim)
+    block_n = 256 if kernel_head_dim <= 64 else 128 if kernel_head_dim <= 128 else 64
+    # Q tile + double-buffered K/V tiles, plus one KiB static shared memory.
+    smem_bytes = (64 * kernel_head_dim + 2 * block_n * kernel_head_dim) * 2 + 1024
+    ctas_per_sm = min(
+        smem_per_sm // smem_bytes,
+        regs_per_sm // (4 * 32 * 256),
+        max_threads_per_sm // (4 * 32),
+    )
+    # FA2's split heuristic assumes two CTAs per SM.
+    if ctas_per_sm != 1:
+        return 0
+
+    slots = num_sms * ctas_per_sm
+    ctas_per_split = num_reqs * num_heads_kv
+    num_kv_blocks = (seq_len + block_n - 1) // block_n
+    splits = min(slots // ctas_per_split, num_kv_blocks, _FA2_MAX_NUM_SPLITS)
+    grid_ctas = ctas_per_split * splits
+    if splits <= 1 or grid_ctas > slots or grid_ctas * 5 < slots * 4:
+        return 0
+    return splits
+
+
+def _fa2_split_decode_eligible(layers: dict[str, Any], num_heads_kv: int) -> bool:
+    found = False
+    for layer in layers.values():
+        for impl in layer.impl.get_impl_variants():
+            if not isinstance(impl, FlashAttentionImpl):
+                continue
+            found = True
+            if (
+                impl.vllm_flash_attn_version != 2
+                or impl.attn_type != AttentionType.DECODER
+                or impl.sliding_window != (-1, -1)
+                or impl.alibi_slopes is not None
+                or impl.logits_soft_cap != 0
+                or impl.sinks is not None
+                or impl.num_kv_heads != num_heads_kv
+                or impl.num_heads <= impl.num_kv_heads
+                or impl.num_heads % impl.num_kv_heads != 0
+                or impl.num_heads // impl.num_kv_heads > 64
+            ):
+                return False
+    return found
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
@@ -933,6 +1001,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
         self.max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
+        self._building_for_cudagraph_capture = False
 
         if self.use_full_cuda_graph and self.aot_schedule:
             # FA3 scheduler_metadata size: 1 + round_up(batch_size, 4) * 4
@@ -954,6 +1023,29 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # pre-allocated during capture.
             self.max_num_splits = (
                 self.attention_config.flash_attn_max_num_splits_for_cuda_graph
+            )
+
+        self._fa2_decode_split_resources: tuple[int, int, int, int] | None = None
+        if (
+            self.use_full_cuda_graph
+            and fa_versions == {2}
+            and self.dcp_world_size == 1
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
+            and self.headdim <= _FA2_HEAD_DIMS[-1]
+            and current_platform.is_cuda()
+            and self.device.type == "cuda"
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and not self.parallel_config.use_ubatching
+            and self.num_heads_q > self.num_heads_kv
+            and self.num_heads_q % self.num_heads_kv == 0
+            and _fa2_split_decode_eligible(layers, self.num_heads_kv)
+        ):
+            props = torch.cuda.get_device_properties(self.device)
+            self._fa2_decode_split_resources = (
+                props.multi_processor_count,
+                props.shared_memory_per_multiprocessor,
+                props.regs_per_multiprocessor,
+                props.max_threads_per_multi_processor,
             )
 
         if self.dcp_world_size > 1:
@@ -995,6 +1087,18 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             self.mm_prefix_query_ranges_gpu = torch.empty(
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
+
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> FlashAttentionMetadata:
+        self._building_for_cudagraph_capture = True
+        try:
+            return self.build(
+                common_prefix_len=0,
+                common_attn_metadata=common_attn_metadata,
+            )
+        finally:
+            self._building_for_cudagraph_capture = False
 
     def build(
         self,
@@ -1054,6 +1158,29 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # num_heads, num_tokens, head_size] are allocated. Therefore,
             # we only set num_splits when using cuda graphs.
             max_num_splits = self.max_num_splits
+
+        if (
+            self._building_for_cudagraph_capture
+            and self._fa2_decode_split_resources is not None
+            and self.max_cudagraph_size is not None
+            and num_actual_tokens <= self.max_cudagraph_size
+            and max_query_len == 1
+            and num_actual_tokens == num_reqs
+            and not common_attn_metadata.pcp_partitioned
+        ):
+            num_sms, smem_per_sm, regs_per_sm, max_threads_per_sm = (
+                self._fa2_decode_split_resources
+            )
+            max_num_splits = _fa2_decode_num_splits(
+                num_reqs=num_reqs,
+                seq_len=max_seq_len,
+                num_heads_kv=self.num_heads_kv,
+                head_dim=self.headdim,
+                num_sms=num_sms,
+                smem_per_sm=smem_per_sm,
+                regs_per_sm=regs_per_sm,
+                max_threads_per_sm=max_threads_per_sm,
+            )
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1
