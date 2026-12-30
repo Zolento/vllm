@@ -2798,6 +2798,34 @@ _NO_LIVE_PLANS = ScheduleEndContext(
 
 
 @pytest.mark.cpu_test
+def test_waiting_plan_keeps_committed_chunks_across_an_unscheduled_step():
+    """A plan waiting for a stored chunk keeps its committed chunks pinned
+    across a step that schedules nothing, so a competing store cannot evict
+    them before the plan becomes readable."""
+    manager = CPUOffloadingManager(num_chunks=3)
+    scheduler, request, _, keys = _make_connector_over(manager)
+    producer, trigger = ReqContext("producer"), StoreTrigger.ON_COMPUTE
+    positions = [16, 32, 48]
+    assert manager.prepare_store(keys, positions, producer, trigger=trigger) is not None
+    manager.complete_store(keys[:-1], positions[:-1], producer, trigger=trigger)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    # The step schedules nothing, so the waiting plan is not live.
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert manager.is_evictable(keys[0]) is False
+
+    manager.complete_store(keys[-1:], positions[-1:], producer, trigger=trigger)
+    competitor = manager.prepare_store(
+        [make_offload_key(b"other", 0)],
+        [16],
+        ReqContext("competitor"),
+        trigger=trigger,
+    )
+    assert competitor is not None and competitor.keys_to_store == []
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
+
+
+@pytest.mark.cpu_test
 def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
     """A zero-hit lookup after a deferred commit releases committed pins."""
     env = _make_tiering_env(tmp_path)

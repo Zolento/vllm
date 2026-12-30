@@ -722,7 +722,7 @@ def test_commit_builds_no_load_spec(policy):
 
 def test_commit_pins_follow_a_repeat_commit():
     """A repeat commit releases the keys it drops and pins a kept key once; a
-    chunk still being stored is pinned by the first commit after it lands."""
+    chunk still being stored joins the plan's pins when it lands."""
     manager = make_cpu_manager()
     kept, dropped, pending = to_keys([1, 2, 3])
     _store_ready(manager, [kept, dropped])
@@ -739,13 +739,61 @@ def test_commit_pins_follow_a_repeat_commit():
     manager.complete_store(
         [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
     )
-    assert manager.is_evictable(pending) is True
+    assert manager.is_evictable(pending) is False
     assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
     assert manager.is_evictable(pending) is False
 
     manager.on_request_finished(ctx)
     assert manager.is_evictable(kept) is True
     assert manager.is_evictable(pending) is True
+
+
+def test_unscheduled_plan_keeps_pins_while_another_store_lands():
+    """A plan waiting on a chunk another request is still writing keeps its
+    other pins, and gives them back once nothing it needs is pending."""
+    manager = make_cpu_manager(num_chunks=4)
+    resident, in_flight = to_keys([1, 2])
+    reader = make_req_context("reader")
+    writer = make_req_context("writer")
+    trigger = StoreTrigger.ON_COMPUTE
+    _store_ready(manager, [resident])
+    assert manager.prepare_store([in_flight], [32], writer, trigger=trigger) is not None
+    committed = manager.commit_hits([resident, in_flight], [16, 32], reader)
+    assert committed is not None and not committed.readable
+
+    _end_schedule(manager)
+    assert manager.is_evictable(resident) is False
+
+    manager.complete_store([in_flight], [32], writer, trigger=trigger)
+    assert manager.is_evictable(resident) is False
+    assert manager.is_evictable(in_flight) is False
+
+    # With nothing left pending, the unscheduled plan gives its pins back.
+    _end_schedule(manager)
+    assert manager.is_evictable(resident) is True
+    assert manager.is_evictable(in_flight) is True
+
+
+def test_unscheduled_plan_survives_a_store_pressure_step():
+    """A store competing for room does not evict the chunks a waiting plan
+    committed while one of its keys was still being stored."""
+    manager = make_cpu_manager(num_chunks=2)
+    resident, in_flight = to_keys([1, 2])
+    reader = make_req_context("reader")
+    writer = make_req_context("writer")
+    trigger = StoreTrigger.ON_COMPUTE
+    _store_ready(manager, [resident])
+    assert manager.prepare_store([in_flight], [32], writer, trigger=trigger) is not None
+    committed = manager.commit_hits([resident, in_flight], [16, 32], reader)
+    assert committed is not None and not committed.readable
+
+    _end_schedule(manager)
+    manager.complete_store([in_flight], [32], writer, trigger=trigger)
+
+    output = manager.prepare_store(to_keys([3]), [48], writer, trigger=trigger)
+    assert output is not None and output.keys_to_store == []
+    recommitted = manager.commit_hits([resident, in_flight], [16, 32], reader)
+    assert recommitted is not None and recommitted.readable
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
