@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import json
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -25,10 +27,18 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 
 logger = init_logger(__name__)
+_TASK_A_TRACE_PATH = os.environ.get("VLLM_TASK_A_TRACE")
 _PROFILE_REPLAYS = 5
 # Profile each size at the configured context and at this fraction of it, so
 # the fit can separate the KV-read cost from the rest of the forward.
 _PROFILE_SHORT_CONTEXT_FRACTION = 8
+
+
+def _task_a_trace(record: dict) -> None:
+    if _TASK_A_TRACE_PATH:
+        with open(_TASK_A_TRACE_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -344,6 +354,7 @@ class AdaptiveVerificationManager:
         max_concurrent_batches: int = 2,
     ):
         self.req_states = req_states
+        self._trace_step = 0
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -532,6 +543,18 @@ class AdaptiveVerificationManager:
             self._cudagraph_limit,
         )
         self.kv_cost_ms_per_token = kv_cost_ms_per_token
+        _task_a_trace(
+            {
+                "event": "cost_curves",
+                "draft_curve": draft_curve,
+                "verify_curve": verify_curve,
+                "kv_cost_ms_per_token": kv_cost_ms_per_token,
+                "cudagraph_limit": self._cudagraph_limit,
+                "max_num_reqs": self.req_states.max_num_reqs,
+                "max_num_batched_tokens": self.req_states.max_num_batched_tokens,
+                "num_speculative_steps": self.num_speculative_steps,
+            }
+        )
         logger.debug(
             "DSpark cost tables: %s, verify cost per KV token: %.3g ms",
             self.cost_tables,
@@ -587,6 +610,16 @@ class AdaptiveVerificationManager:
             if self._early_exit is not None:
                 self._stale_num_drafted[write_idx].copy_to_cpu()
             self._copy_events[write_idx].record()
+        if _TASK_A_TRACE_PATH:
+            _task_a_trace(
+                {
+                    "event": "confidences",
+                    "step": int(self._trace_step),
+                    "num_reqs": int(num_reqs),
+                    "rows": confidence_probs[:num_reqs].float().cpu().tolist(),
+                }
+            )
+            self._trace_step += 1
 
     def get_num_tokens(
         self,
@@ -653,6 +686,33 @@ class AdaptiveVerificationManager:
         draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
             (draft_budget, draft_stop_threshold), src=0
         )
+        if _TASK_A_TRACE_PATH:
+            _task_a_trace(
+                {
+                    "event": "decision",
+                    "step": int(self._trace_step),
+                    "num_reqs": int(num_reqs),
+                    "stale_idx": int(self._stale_idx),
+                    "num_stale_slots": len(self._stale_confidences),
+                    "scheduled_tokens": np.asarray(scheduled_tokens).tolist(),
+                    "scheduled_drafts": np.asarray(scheduled_drafts).tolist(),
+                    "num_non_draft_tokens": np.asarray(num_non_draft_tokens).tolist(),
+                    "num_kv_tokens": np.asarray(num_kv_tokens).tolist(),
+                    "confidences": np.asarray(stale_confidences).tolist(),
+                    "max_draft_budget": int(max_draft_budget),
+                    "costs": np.asarray(costs).tolist(),
+                    "expected_tokens": np.asarray(
+                        num_tokens_to_estimated_accepted_tokens
+                    ).tolist(),
+                    "tokens_per_ms": np.asarray(tokens_per_ms).tolist(),
+                    "chosen_budget": int(draft_budget),
+                    "draft_stop_threshold": float(draft_stop_threshold),
+                    "draft_cost_ms": float(draft_cost_ms[num_reqs]),
+                    "kv_cost_ms": float(
+                        self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
+                    ),
+                }
+            )
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
 

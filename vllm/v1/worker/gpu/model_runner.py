@@ -18,6 +18,8 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import json
+import os
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -220,6 +222,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+_TASK_A_TRACE_PATH = os.environ.get("VLLM_TASK_A_TRACE")
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -366,6 +369,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing = StepTimingCollector()
+        self._task_a_events: list = []
+        self._task_a_current_events = None
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -1990,6 +1995,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
+        _task_a_events = None
+        if _TASK_A_TRACE_PATH and not dummy_run:
+            _task_a_events = tuple(torch.Event(enable_timing=True) for _ in range(4))
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -2322,6 +2330,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if _task_a_events is not None:
+            _task_a_events[0].record()
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2377,6 +2387,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if _task_a_events is not None:
+            _task_a_events[1].record()
+            self._task_a_current_events = _task_a_events
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2439,6 +2452,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
+        _task_a_events = getattr(self, "_task_a_current_events", None)
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2541,6 +2555,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch, num_sampled)
         )
+        if _TASK_A_TRACE_PATH and self.speculator is not None:
+            n = input_batch.num_reqs
+            with open(_TASK_A_TRACE_PATH, "a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "event": "outcome",
+                            "num_reqs": int(n),
+                            "num_sampled": num_sampled[:n].tolist(),
+                            "num_rejected": num_rejected[:n].tolist(),
+                            "num_drafted": None
+                            if num_drafted_tokens_per_req is None
+                            else num_drafted_tokens_per_req[:n].tolist(),
+                            "num_verified": None
+                            if num_verified_tokens_per_req is None
+                            else num_verified_tokens_per_req[:n].tolist(),
+                            "scheduled_drafts": None
+                            if input_batch.num_draft_tokens_per_req is None
+                            else input_batch.num_draft_tokens_per_req.tolist(),
+                            "total_verified": int(input_batch.num_draft_tokens),
+                        }
+                    )
+                    + "\n"
+                )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2600,6 +2638,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.speculator is not None:
             assert self.sampler is not None
+            if _task_a_events is not None:
+                _task_a_events[2].record()
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
@@ -2639,6 +2679,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
+            if _task_a_events is not None:
+                _task_a_events[3].record()
+                self._task_a_events.append(
+                    (
+                        _task_a_events,
+                        int(input_batch.num_reqs),
+                        int(input_batch.num_tokens),
+                        int(input_batch.num_draft_tokens),
+                        int(num_spec_tokens),
+                    )
+                )
+                self._task_a_current_events = None
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
@@ -2750,6 +2802,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if _TASK_A_TRACE_PATH and getattr(self, "_task_a_events", None):
+            torch.accelerator.synchronize()
+            with open(_TASK_A_TRACE_PATH, "a", encoding="utf-8") as f:
+                for i, (ev, nreq, ntok, nverified, ksched) in enumerate(
+                    self._task_a_events
+                ):
+                    f.write(
+                        json.dumps(
+                            {
+                                "event": "timing",
+                                "step": i,
+                                "forward_ms": ev[0].elapsed_time(ev[1]),
+                                "draft_ms": ev[2].elapsed_time(ev[3]),
+                                "num_reqs": nreq,
+                                "num_tokens": ntok,
+                                "verified": nverified,
+                                "ksched": ksched,
+                            }
+                        )
+                        + "\n"
+                    )
+            self._task_a_events = []
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()
